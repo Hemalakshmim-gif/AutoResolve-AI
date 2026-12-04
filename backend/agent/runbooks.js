@@ -1,4 +1,4 @@
-import { runbooks } from "../data/store.js";
+import { ensureBlastRadius, runbooks } from "../data/store.js";
 
 const normalize = (value) => String(value ?? "").toLowerCase();
 const genericTerms = new Set([
@@ -53,8 +53,10 @@ export function addRunbook(input) {
     solution: input.solution,
     riskLevel: input.riskLevel || "LOW",
     steps: input.steps || [input.solution],
-    previewCommand: input.previewCommand || "Manual procedure; see steps."
+    previewCommand: input.previewCommand || "Manual procedure; see steps.",
+    blastRadius: input.blastRadius
   };
+  book.blastRadius = ensureBlastRadius(book);
   runbooks.push(book);
   return book;
 }

@@ -27,6 +27,15 @@ Open the Vite URL shown in the terminal (normally `http://localhost:5173`). Vite
 
 The backend can also be started directly with `npm --prefix backend start`. Set `PORT` to change its port. To enable optional Gemini incident analysis, provide `GEMINI_API_KEY`; deterministic triage and RCA generation work without it.
 
+## Authentication
+
+- Register an employee at `/signup`; registration always assigns the `employee` role.
+- Sign in at `/login`. Sessions use an HttpOnly, SameSite=Lax cookie; production also marks it Secure.
+- Employee passwords are stored as salted scrypt hashes in `backend/data/state.json`, never as plaintext. This existing state file is ignored by Git.
+- Create an engineer account from an interactive terminal with `npm --prefix backend run create:engineer`. Public registration cannot create engineers.
+- The existing role picker remains available as a local demo. In development, demo API access is enabled unless `DEMO_MODE=false`. Production always disables the demo API bypass; set `NODE_ENV=production` and configure `CLIENT_ORIGIN` for the deployed frontend.
+- The JSON store is intended for this single-process local/demo application. It is not a transactional production user database; use a dedicated database before deploying for multi-process or production use.
+
 ## Production build
 
 ```sh

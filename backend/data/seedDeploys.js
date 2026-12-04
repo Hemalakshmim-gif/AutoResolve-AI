@@ -19,10 +19,10 @@ export const seedDeploys = [
   }
 ];
 
-export function correlateDeployment(ticket, windowMinutes = 120) {
+export function correlateDeployment(ticket, windowMinutes = 120, deploymentRecords = seedDeploys) {
   const incidentText = [ticket.relatedModule, ticket.errorCode, ticket.message, ticket.description, ticket.process, ticket.logs]
     .filter(Boolean).join(" ").toLowerCase();
-  const recent = seedDeploys
+  const recent = deploymentRecords
     .filter((deploy) => Date.now() - Date.parse(deploy.createdAt) <= windowMinutes * 60_000)
     .filter((deploy) => {
       const service = deploy.service.toLowerCase();

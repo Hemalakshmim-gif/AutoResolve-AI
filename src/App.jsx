@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback, createContext, useContext } from 'react';
 import logoUrl from './assets/autoresolve-ai-logo.png';
+import AuthPage from './AuthPages.jsx';
 import {
   ShieldCheck,
   Sparkles,
@@ -401,6 +402,7 @@ const AppContext = createContext(null);
 const apiRequest = async (path, options = {}) => {
   const response = await fetch(path, {
     ...options,
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...options.headers },
   });
   const payload = await response.json().catch(() => ({}));
@@ -408,11 +410,31 @@ const apiRequest = async (path, options = {}) => {
   return payload;
 };
 
+const validateRunbookSolutionText = (value) => {
+  const solution = String(value || '').trim().replace(/\s+/g, ' ');
+  if (!solution) return 'Describe the specific fix before resolving this ticket and learning a runbook.';
+  if (solution.length < 15) return 'The fix description must be at least 15 characters. Include the action taken and what it changed.';
+  const normalized = solution.toLowerCase().replace(/[.!]+$/g, '').trim();
+  const genericSolutions = new Set(['fixed', 'done', 'ok', 'okay', 'resolved', 'restarted', 'na', 'n/a']);
+  const genericPhrase = /^(?:(?:it|issue|the issue|this issue|problem|the problem|ticket|the ticket|system|server|service|the server|the service)\s+(?:(?:is|was|has been)\s+)?)?(?:fixed|done|ok|okay|resolved|restarted|na|n\/a)(?:\s+successfully)?$|^restarted\s+(?:the\s+)?(?:server|service|system)(?:\s+successfully)?$/;
+  return genericSolutions.has(normalized) || genericPhrase.test(normalized)
+    ? 'That fix description is too generic. Describe the specific action taken and how it resolved the issue.'
+    : '';
+};
+
 const fromApiRunbook = (book) => ({
   ...book,
   module: book.relatedModule || book.module || 'Infrastructure',
   title: book.title || book.error,
   executionCommand: book.previewCommand || book.executionCommand || '',
+  blastRadius: book.blastRadius || {
+    scope: `${book.relatedModule || book.module || 'Infrastructure'} module — ${book.process || book.service || 'related service process'}`,
+    reversibility: String(book.riskLevel || 'LOW').toLowerCase() === 'high'
+      ? 'State-changing operation; rollback or recovery may require operator intervention.'
+      : 'Reversible operation; confirm the affected state can be restored if needed.',
+    verificationCheck: (book.steps || []).slice().reverse().find((step) => /verif|check|confirm|health/i.test(String(step))) ||
+      'Run the post-fix health check and confirm the affected service is healthy.',
+  },
   riskLevel: String(book.riskLevel || 'LOW').toLowerCase() === 'high' ? 'High' : 'Low',
 });
 
@@ -441,6 +463,10 @@ const fromApiTicket = (ticket) => {
     createdAt: ticket.createdAt, updatedAt: ticket.resolvedAt || ticket.createdAt, description,
     employeeSummary: ticket.ticketReply || description, confidence: Math.round((analysis.confidenceScore || 0.58) * 100),
     hypothesis: analysis.rootCauseSummary || '', isKnownError: Boolean(runbook), matchedRunbookId: runbook?.id || analysis.matchedRunbookId,
+    driftDetected: Boolean(analysis.driftDetected), driftReason: analysis.driftReason || '',
+    blastRadius: ticket.blastRadius || runbook?.blastRadius || analysis.blastRadius || null,
+    shadowMatch: analysis.shadowMatch || null,
+    crossModuleRedirect: analysis.crossModuleRedirect || null,
     riskLevel: runbook?.riskLevel === 'HIGH' ? 'High' : 'Low', deduplicatedCount: ticket.dedupedCount || 1,
     currentStageIndex: status === 'Resolved' ? 6 : status === 'Awaiting Approval' ? 3 : 2, timeline,
     finalResolution: ticket.resolution?.solution || ticket.ticketReply,
@@ -449,7 +475,12 @@ const fromApiTicket = (ticket) => {
 
 function AppProvider({ children }) {
   // Role: 'select' | 'employee' | 'engineer'
-  const [role, setRole] = useState(() => localStorage.getItem(STORAGE_KEYS.ROLE) || 'select');
+  const [role, setRole] = useState(() => window.location.pathname === '/demo' ? 'select' : localStorage.getItem(STORAGE_KEYS.ROLE) || 'select');
+  const [authRoute, setAuthRoute] = useState(() => {
+    const path = window.location.pathname;
+    return path === '/demo' ? null : path === '/signup' ? '/signup' : '/login';
+  });
+  const [authenticatedUser, setAuthenticatedUser] = useState(null);
   const [activeRoute, setActiveRoute] = useState('/engineer/dashboard');
   const [selectedIncidentId, setSelectedIncidentId] = useState('INC-2041');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -515,8 +546,32 @@ function AppProvider({ children }) {
     }
   });
 
+  useEffect(() => {
+    let active = true;
+    if (window.location.pathname === '/demo') return () => { active = false; };
+    apiRequest('/api/auth/me')
+      .then(({ user }) => {
+        if (!active || !user) return;
+        const destination = user.role === 'engineer' ? '/engineer/dashboard' : '/employee/dashboard';
+        setAuthenticatedUser(user);
+        setRole(user.role);
+        setActiveRoute(destination);
+        setAuthRoute(null);
+        window.history.replaceState({}, '', destination);
+      })
+      .catch(() => {
+        if (!active) return;
+        setAuthenticatedUser(null);
+        setRole('select');
+        const path = window.location.pathname;
+        setAuthRoute(path === '/signup' ? '/signup' : '/login');
+      });
+    return () => { active = false; };
+  }, []);
+
   // The API is the shared source of truth; polling also recovers updates if the UI reconnects.
   useEffect(() => {
+    if (!authenticatedUser && window.location.pathname !== '/demo') return undefined;
     let active = true;
     let loading = false;
     const refresh = async () => {
@@ -537,7 +592,7 @@ function AppProvider({ children }) {
     refresh();
     const timer = window.setInterval(refresh, 2000);
     return () => { active = false; window.clearInterval(timer); };
-  }, []);
+  }, [authenticatedUser, authRoute]);
 
   // Modals & Toasts
   const [toasts, setToasts] = useState([]);
@@ -603,6 +658,7 @@ function AppProvider({ children }) {
   }, []);
 
   const selectRole = useCallback((newRole) => {
+    if (authenticatedUser) return;
     setRole(newRole);
     setFocusMode(false);
     if (newRole === 'employee') {
@@ -610,7 +666,58 @@ function AppProvider({ children }) {
     } else if (newRole === 'engineer') {
       setActiveRoute('/engineer/dashboard');
     }
+  }, [authenticatedUser]);
+
+  const navigateAuth = useCallback((path) => {
+    window.history.pushState({}, '', path);
+    setAuthRoute(path);
   }, []);
+
+  const enterDemo = useCallback(() => {
+    window.history.pushState({}, '', '/demo');
+    setAuthenticatedUser(null);
+    setRole('select');
+    setAuthRoute(null);
+  }, []);
+
+  const acceptAuthenticatedUser = useCallback((user, { registered = false } = {}) => {
+    setAuthenticatedUser(user);
+    setRole(user.role);
+    const destination = user.role === 'engineer' ? '/engineer/dashboard' : '/employee/dashboard';
+    setActiveRoute(destination);
+    setFocusMode(false);
+    setAuthRoute(null);
+    window.history.replaceState({}, '', destination);
+    addToast(registered ? 'Account created successfully.' : 'Signed in successfully.', 'success');
+  }, [addToast]);
+
+  const logout = useCallback(async () => {
+    try { await apiRequest('/api/auth/logout', { method: 'POST' }); }
+    catch (error) { console.warn(`Sign-out request failed: ${error.message}`); }
+    setAuthenticatedUser(null);
+    setRole('select');
+    setAuthRoute('/login');
+    window.history.replaceState({}, '', '/login');
+  }, []);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const path = window.location.pathname;
+      if (path === '/demo' && !authenticatedUser) {
+        setRole('select');
+        setAuthRoute(null);
+      } else if (authenticatedUser) {
+        const destination = authenticatedUser.role === 'engineer' ? '/engineer/dashboard' : '/employee/dashboard';
+        if (path === '/login' || path === '/signup') window.history.replaceState({}, '', destination);
+        setAuthRoute(null);
+      } else {
+        setRole('select');
+        setAuthRoute(path === '/signup' ? '/signup' : path === '/login' ? '/login' : '/login');
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [authenticatedUser]);
 
   const nowTime = () => {
     const d = new Date();
@@ -682,7 +789,7 @@ function AppProvider({ children }) {
     try {
       await apiRequest(`/api/tickets/${incidentId}/resolve-learn`, {
         method: 'POST',
-        body: JSON.stringify({ solution: `${solutionTitle}: ${solutionSteps}`, resolvedBy: 'Assigned owner', notes: ticketReply }),
+        body: JSON.stringify({ solution: `${solutionTitle}: ${solutionSteps}`, solutionSteps, resolvedBy: 'Assigned owner', notes: ticketReply }),
       });
       setResolveModalIncident(null);
       addToast(`${incidentId} resolved and a runbook was learned.`, 'success');
@@ -1072,6 +1179,12 @@ function AppProvider({ children }) {
 
   const value = {
     role,
+    authenticatedUser,
+    logout,
+    authRoute,
+    navigateAuth,
+    enterDemo,
+    acceptAuthenticatedUser,
     selectRole,
     activeRoute,
     navigate,
@@ -1319,6 +1432,7 @@ function ResolveAndLearnModal() {
   const [solutionSteps, setSolutionSteps] = useState('');
   const [riskLevel, setRiskLevel] = useState('Low');
   const [ticketReply, setTicketReply] = useState('');
+  const [solutionTouched, setSolutionTouched] = useState(false);
 
   useEffect(() => {
     if (resolveModalIncident) {
@@ -1336,6 +1450,7 @@ function ResolveAndLearnModal() {
         setTicketReply('Your issue has been investigated and resolved by our engineering team.');
       }
       setRiskLevel('Low');
+      setSolutionTouched(false);
     }
   }, [resolveModalIncident]);
 
@@ -1343,7 +1458,8 @@ function ResolveAndLearnModal() {
 
   const handleSubmit = (e) => {
     e.preventDefault();
-    if (!solutionTitle.trim() || !solutionSteps.trim()) return;
+    setSolutionTouched(true);
+    if (!solutionTitle.trim() || validateRunbookSolutionText(solutionSteps)) return;
     completeResolveAndLearn(resolveModalIncident.id, {
       solutionTitle,
       solutionSteps,
@@ -1396,13 +1512,19 @@ function ResolveAndLearnModal() {
               Technical Solution & Runbook Steps *
             </label>
             <textarea
-              required
               rows={3}
               value={solutionSteps}
-              onChange={(e) => setSolutionSteps(e.target.value)}
+              onChange={(e) => { setSolutionSteps(e.target.value); setSolutionTouched(true); }}
+              onBlur={() => setSolutionTouched(true)}
+              aria-invalid={solutionTouched && Boolean(validateRunbookSolutionText(solutionSteps))}
               placeholder="Document exact commands or remediation steps for future autonomous execution..."
-              className="w-full px-3.5 py-2.5 rounded-xl border border-[#E2E8F0] text-sm text-[#2B303A] focus:outline-none focus:border-[#3B6E8C]"
+              className={`w-full px-3.5 py-2.5 rounded-xl border text-sm text-[#2B303A] focus:outline-none focus:border-[#3B6E8C] ${solutionTouched && validateRunbookSolutionText(solutionSteps) ? 'border-[#B45309]' : 'border-[#E2E8F0]'}`}
             />
+            {solutionTouched && validateRunbookSolutionText(solutionSteps) && (
+              <p className="mt-1.5 text-xs leading-relaxed text-[#B45309]" role="alert">
+                {validateRunbookSolutionText(solutionSteps)}
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1925,6 +2047,8 @@ function RoleSelectionScreen() {
 function AppLayout({ children }) {
   const {
     role,
+    authenticatedUser,
+    logout,
     selectRole,
     activeRoute,
     navigate,
@@ -2022,8 +2146,8 @@ function AppLayout({ children }) {
           {/* Mandatory Local Simulation Mode Indicator */}
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-[#EFF6FF] text-[#3B6E8C] border border-[#3B6E8C]/20">
             <span className="w-1.5 h-1.5 rounded-full bg-[#3B6E8C]" />
-            <span className="hidden sm:inline">Local Simulation Mode</span>
-            <span className="sm:hidden">Sim Mode</span>
+            <span className="hidden sm:inline">{authenticatedUser ? 'Authenticated Session' : 'Local Simulation Mode'}</span>
+            <span className="sm:hidden">{authenticatedUser ? 'Signed In' : 'Sim Mode'}</span>
           </span>
 
           {/* Focus Mode Toggle (Engineer) */}
@@ -2043,7 +2167,7 @@ function AppLayout({ children }) {
           )}
 
           {/* Workspace Switcher */}
-          <div className="hidden sm:flex items-center bg-[#F4F5F2] p-0.5 rounded-xl border border-[#E2E8F0]">
+          {!authenticatedUser && <div className="hidden sm:flex items-center bg-[#F4F5F2] p-0.5 rounded-xl border border-[#E2E8F0]">
             <button
               onClick={() => selectRole('employee')}
               className={`px-2.5 py-1 rounded-lg text-xs font-medium transition ${
@@ -2064,7 +2188,7 @@ function AppLayout({ children }) {
             >
               Engineer
             </button>
-          </div>
+          </div>}
 
           {/* Notifications shortcut */}
           <button
@@ -2143,21 +2267,21 @@ function AppLayout({ children }) {
               {!sidebarCollapsed && (
                 <div className="px-3 py-2.5 rounded-xl bg-[#F4F5F2] text-xs">
                   <p className="font-medium text-[#2B303A]">
-                    {role === 'employee' ? 'Priya Nair' : 'Alex Rivera'}
+                    {authenticatedUser?.fullName || (role === 'employee' ? 'Priya Nair' : 'Alex Rivera')}
                   </p>
                   <p className="text-[#64748B] mt-0.5">
-                    {role === 'employee' ? 'Operations Analyst (Demo)' : 'Principal SRE (Demo)'}
+                    {authenticatedUser ? authenticatedUser.role === 'engineer' ? 'IT Engineer' : 'Employee' : role === 'employee' ? 'Operations Analyst (Demo)' : 'Principal SRE (Demo)'}
                   </p>
                 </div>
               )}
               <div className="flex items-center justify-between gap-1">
                 <button
-                  onClick={() => selectRole('select')}
+                  onClick={() => authenticatedUser ? logout() : selectRole('select')}
                   className="flex-1 flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-medium text-[#64748B] hover:text-[#2B303A] hover:bg-slate-100 transition"
-                  title="Switch Role Screen"
+                  title={authenticatedUser ? 'Sign out' : 'Switch Role Screen'}
                 >
                   <LogOut className="w-4 h-4 shrink-0" />
-                  {!sidebarCollapsed && <span>Role Switch</span>}
+                  {!sidebarCollapsed && <span>{authenticatedUser ? 'Sign out' : 'Role Switch'}</span>}
                 </button>
                 <button
                   onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
@@ -2219,24 +2343,30 @@ function AppLayout({ children }) {
               </div>
 
               <div className="pt-3 border-t border-[#E2E8F0] space-y-2">
-                <button
-                  onClick={() => {
-                    selectRole(role === 'employee' ? 'engineer' : 'employee');
-                    setMobileMenuOpen(false);
-                  }}
-                  className="w-full px-3 py-2 rounded-xl bg-[#EFF6FF] text-[#3B6E8C] text-xs font-medium"
-                >
-                  Switch to {role === 'employee' ? 'Engineer Command Center' : 'Employee Portal'}
-                </button>
-                <button
-                  onClick={() => {
-                    selectRole('select');
-                    setMobileMenuOpen(false);
-                  }}
-                  className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] text-xs font-medium text-[#64748B]"
-                >
-                  Role Selection Screen
-                </button>
+                {authenticatedUser ? (
+                  <button onClick={() => { logout(); setMobileMenuOpen(false); }} className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] text-xs font-medium text-[#64748B]">
+                    Sign out
+                  </button>
+                ) : <>
+                  <button
+                    onClick={() => {
+                      selectRole(role === 'employee' ? 'engineer' : 'employee');
+                      setMobileMenuOpen(false);
+                    }}
+                    className="w-full px-3 py-2 rounded-xl bg-[#EFF6FF] text-[#3B6E8C] text-xs font-medium"
+                  >
+                    Switch to {role === 'employee' ? 'Engineer Command Center' : 'Employee Portal'}
+                  </button>
+                  <button
+                    onClick={() => {
+                      selectRole('select');
+                      setMobileMenuOpen(false);
+                    }}
+                    className="w-full px-3 py-2 rounded-xl border border-[#E2E8F0] text-xs font-medium text-[#64748B]"
+                  >
+                    Role Selection Screen
+                  </button>
+                </>}
               </div>
             </div>
           </div>
@@ -2880,7 +3010,7 @@ function EmployeeNotifications() {
 
 // PAGE 6: Employee Profile & Settings
 function EmployeeSettings() {
-  const { preferences, setPreferences, selectRole, addToast } = useApp();
+  const { preferences, setPreferences, selectRole, addToast, authenticatedUser, logout } = useApp();
 
   const togglePref = (key) => {
     setPreferences((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -2891,19 +3021,19 @@ function EmployeeSettings() {
     <div className="max-w-2xl mx-auto space-y-6">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-[#2B303A]">Profile & Settings</h1>
-        <p className="mt-1 text-sm text-[#64748B]">Manage your support preferences and demo workspace role.</p>
+        <p className="mt-1 text-sm text-[#64748B]">Manage your support preferences and account details.</p>
       </div>
 
       <BentoCard>
         <div className="flex items-center gap-4">
           <div className="w-14 h-14 rounded-2xl bg-[#EFF6FF] text-[#3B6E8C] flex items-center justify-center text-lg font-semibold">
-            PN
+            {(authenticatedUser?.fullName || 'Priya Nair').split(/\s+/).map((part) => part[0]).join('').slice(0, 2).toUpperCase()}
           </div>
           <div>
-            <h2 className="text-lg font-semibold text-[#2B303A]">Priya Nair</h2>
-            <p className="text-sm text-[#64748B]">Operations Analyst • Global Enterprise Operations</p>
+            <h2 className="text-lg font-semibold text-[#2B303A]">{authenticatedUser?.fullName || 'Priya Nair'}</h2>
+            <p className="text-sm text-[#64748B]">{authenticatedUser?.email || 'Operations Analyst • Global Enterprise Operations'}</p>
             <span className="mt-1.5 inline-block px-2.5 py-0.5 rounded-full text-xs font-medium bg-[#F4F5F2] text-[#64748B]">
-              Demo Employee Profile (Simulated Session)
+              {authenticatedUser ? 'Verified Employee Account' : 'Demo Employee Profile (Simulated Session)'}
             </span>
           </div>
         </div>
@@ -2949,7 +3079,7 @@ function EmployeeSettings() {
         </div>
       </BentoCard>
 
-      <BentoCard className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-[#EFF6FF]/40">
+      {!authenticatedUser && <BentoCard className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-[#EFF6FF]/40">
         <div>
           <h3 className="text-sm font-semibold text-[#2B303A]">Frontend Demo Role Information</h3>
           <p className="text-xs text-[#64748B] mt-1">
@@ -2963,7 +3093,8 @@ function EmployeeSettings() {
         >
           Return to Role Selection
         </button>
-      </BentoCard>
+      </BentoCard>}
+      {authenticatedUser && <button onClick={logout} className="px-4 py-2.5 rounded-xl bg-white border border-[#E2E8F0] text-sm font-medium text-[#2B303A] hover:bg-slate-50">Sign out</button>}
     </div>
   );
 }
@@ -3533,6 +3664,13 @@ function EngineerIncidentDetails() {
   const matchedRunbook = incident.matchedRunbookId
     ? runbooks.find((r) => r.id === incident.matchedRunbookId)
     : null;
+  const blastRadius = incident.blastRadius || matchedRunbook?.blastRadius || {
+    scope: `${incident.module || 'Related'} module — ${incident.process || 'affected service process'}`,
+    reversibility: matchedRunbook?.riskLevel === 'High'
+      ? 'State-changing operation; rollback or recovery may require operator intervention.'
+      : 'Reversible operation; confirm the affected state can be restored if needed.',
+    verificationCheck: 'Run the post-fix health check and confirm the affected service is healthy.',
+  };
   const linkedRca = rcas.find((r) => r.incidentId === incident.id);
 
   const toggleLog = (idx) => {
@@ -3664,6 +3802,46 @@ function EngineerIncidentDetails() {
           </div>
 
           <div className="space-y-3.5 text-sm">
+            {incident.crossModuleRedirect && (
+              <div className="p-4 rounded-xl bg-indigo-50 border border-indigo-200 text-slate-800" role="status">
+                <span className="inline-flex items-center rounded-full bg-indigo-100 border border-indigo-200 px-2.5 py-1 text-xs font-semibold text-indigo-900">
+                  Cross-Module Root-Cause Redirect
+                </span>
+                <p className="mt-2 text-sm font-semibold text-slate-900">
+                  {incident.crossModuleRedirect.originalModule} ({incident.crossModuleRedirect.originalOwner}){' '}
+                  <span aria-hidden="true">-&gt;</span>{' '}
+                  {incident.crossModuleRedirect.redirectedModule} ({incident.crossModuleRedirect.redirectedOwner})
+                </p>
+                <p className="mt-2 text-xs leading-relaxed text-slate-700">
+                  <strong>Correlated deployment/change:</strong> {incident.crossModuleRedirect.correlatedChange}
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-700">
+                  <strong>Why the owner changed:</strong> {incident.crossModuleRedirect.reason}
+                </p>
+              </div>
+            )}
+            {incident.status === 'Assigned' && incident.shadowMatch && (
+              <div className="p-3.5 rounded-xl bg-cyan-50 border border-cyan-200 text-slate-800">
+                <span className="inline-flex items-center rounded-full bg-cyan-100 border border-cyan-200 px-2.5 py-1 text-xs font-semibold text-cyan-900">
+                  AI Shadow Reference Hint
+                </span>
+                <p className="mt-2 text-sm font-semibold text-slate-800">
+                  {incident.shadowMatch.similarityPercent}% similarity
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-700">
+                  Similar reference: <strong>{incident.shadowMatch.matchedId}</strong> — {incident.shadowMatch.title}
+                </p>
+                <p className="mt-1.5 text-xs leading-relaxed text-slate-600">{incident.shadowMatch.hint}</p>
+              </div>
+            )}
+            {incident.driftDetected && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950">
+                <span className="inline-flex items-center rounded-full bg-amber-100 border border-amber-300 px-2.5 py-1 text-xs font-semibold text-amber-800">
+                  Potential Runbook Drift
+                </span>
+                <p className="mt-2 text-sm leading-relaxed">{incident.driftReason}</p>
+              </div>
+            )}
             <div className="p-3.5 rounded-xl bg-[#F4F5F2] border border-[#E2E8F0]">
               <p className="text-xs font-semibold uppercase tracking-wider text-[#64748B]">
                 Root Cause Hypothesis
@@ -3708,20 +3886,45 @@ function EngineerIncidentDetails() {
           <span className="text-xs text-[#64748B]">Simulated Frontend Actions</span>
         </div>
 
-        {/* Case 1: High-Risk Known Error Awaiting Approval */}
+        {/* Case 1: Known Error Awaiting Approval */}
         {incident.status === 'Awaiting Approval' && (
           <div className="space-y-4">
             <div className="p-4 rounded-xl bg-[#B45309]/5 border border-[#B45309]/25">
               <p className="text-sm font-semibold text-[#B45309]">
-                This fix needs your approval (High-Risk Safety Gate)
+                {incident.driftDetected
+                  ? 'This fix needs your approval (Potential Runbook Drift)'
+                  : 'This fix needs your approval (High-Risk Safety Gate)'}
               </p>
+              {incident.driftDetected && (
+                <div className="mt-2 rounded-lg bg-amber-50 border border-amber-300 p-3 text-amber-950">
+                  <span className="inline-flex rounded-full bg-amber-100 border border-amber-300 px-2.5 py-1 text-xs font-semibold text-amber-800">
+                    Potential Runbook Drift
+                  </span>
+                  <p className="mt-1.5 text-xs leading-relaxed">{incident.driftReason}</p>
+                </div>
+              )}
               <p className="mt-1 text-xs text-[#2B303A]">
-                Runbook <strong>{matchedRunbook?.id}</strong> modifies active production database connections. Review
-                the simulated execution preview below before proceeding:
+                {incident.driftDetected
+                  ? <>Runbook <strong>{matchedRunbook?.id}</strong> is paused because a recent change may have made its assumptions stale. Review the preview before proceeding:</>
+                  : <>Runbook <strong>{matchedRunbook?.id}</strong> modifies active production database connections. Review the simulated execution preview below before proceeding:</>}
               </p>
               <pre className="mt-2.5 p-3 rounded-lg bg-white border border-[#E2E8F0] text-xs font-mono text-[#2B303A] overflow-x-auto">
                 {matchedRunbook?.executionCommand || 'pg_terminate_backend(idle > 120s)'}
               </pre>
+              <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-2.5" aria-label="Pre-flight blast-radius preview">
+                <div className="rounded-lg bg-white border border-amber-200 p-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">Target Scope</p>
+                  <p className="mt-1 text-xs leading-relaxed text-[#2B303A]">{blastRadius.scope}</p>
+                </div>
+                <div className="rounded-lg bg-white border border-amber-200 p-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">Reversibility</p>
+                  <p className="mt-1 text-xs leading-relaxed text-[#2B303A]">{blastRadius.reversibility}</p>
+                </div>
+                <div className="rounded-lg bg-white border border-amber-200 p-3">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">Post-Fix Health Check</p>
+                  <p className="mt-1 text-xs leading-relaxed text-[#2B303A]">{blastRadius.verificationCheck}</p>
+                </div>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <button
@@ -4241,7 +4444,9 @@ function EngineerSystemMonitoring() {
  */
 
 function MainRouter() {
-  const { role, activeRoute } = useApp();
+  const { role, activeRoute, authRoute, navigateAuth, enterDemo, acceptAuthenticatedUser } = useApp();
+
+  if (authRoute) return <AuthPage key={authRoute} page={authRoute} navigate={navigateAuth} onDemo={enterDemo} onAuthenticated={acceptAuthenticatedUser} />;
 
   if (role === 'select') {
     return <RoleSelectionScreen />;

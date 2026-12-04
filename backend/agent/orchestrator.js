@@ -1,4 +1,4 @@
-import { tickets, telemetry, persistStore } from "../data/store.js";
+import { tickets, telemetry, persistStore, ensureBlastRadius } from "../data/store.js";
 import { triageTicket } from "./triage.js";
 import { findMatchingRunbook } from "./runbooks.js";
 import { executeRunbook, rollbackRunbook } from "./executor.js";
@@ -28,16 +28,29 @@ export async function processIncident(ticket) {
     const runbook = findMatchingRunbook(ticket);
     if (!runbook) {
       ticket.status = "ASSIGNED_TO_OWNER";
-      ticket.assignedOwner = assignedOwner;
+      const redirect = ticket.analysis.crossModuleRedirect;
+      ticket.assignedOwner = redirect?.redirectedOwner || assignedOwner;
       ticket.ticketReply = "We will check the issue & revert back";
-      addStep(ticket, `No runbook match. Assigned to ${ticket.assignedOwner}.`, "warning");
+      if (redirect) {
+        addStep(ticket, `Cross-module correlation: ${redirect.originalModule} (${redirect.originalOwner}) -> ${redirect.redirectedModule} (${redirect.redirectedOwner}). Correlated change: ${redirect.correlatedChange}. ${redirect.reason}`, "warning");
+      } else {
+        addStep(ticket, `No runbook match. Assigned to ${ticket.assignedOwner}.`, "warning");
+      }
       return;
     }
+    runbook.blastRadius = ensureBlastRadius(runbook);
     ticket.runbook = runbook;
     ticket.ticketReply = `Resolved via Runbook ${runbook.id}: ${runbook.solution}`;
     ticket.assignedOwner = "Auto-Agent";
+    if (ticket.analysis.driftDetected) {
+      ticket.status = "AWAITING_APPROVAL";
+      ticket.blastRadius = { ...runbook.blastRadius };
+      addStep(ticket, `Potential runbook drift: ${ticket.analysis.driftReason} Human approval is required before execution.`, "warning");
+      return;
+    }
     if (runbook.riskLevel === "HIGH") {
       ticket.status = "AWAITING_APPROVAL";
+      ticket.blastRadius = { ...runbook.blastRadius };
       addStep(ticket, `Matched high-risk ${runbook.id}; awaiting human approval.`, "warning");
       return;
     }
