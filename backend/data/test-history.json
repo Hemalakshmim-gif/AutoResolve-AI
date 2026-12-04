@@ -1,0 +1,136 @@
+{
+  "recordedAt": "2026-12-04",
+  "description": "Observed manual API and Socket.IO checks for the AutoResolve backend. Ticket IDs can repeat because the in-memory store was restarted before durable persistence was added.",
+  "cases": [
+    {
+      "name": "RB-001 disk cleanup",
+      "result": "passed",
+      "observed": "ERR-DISK-97 matched RB-001, executed the low-risk action, and reached RESOLVED."
+    },
+    {
+      "name": "Deployment correlation",
+      "result": "fixed and passed",
+      "observed": "An unrelated Checkout deployment was initially correlated to a disk incident. Correlation was tightened; subsequent disk incidents reported no relevant recent change."
+    },
+    {
+      "name": "RB-003 approval",
+      "result": "passed",
+      "observed": "The payment database incident entered AWAITING_APPROVAL and resolved after approval."
+    },
+    {
+      "name": "RB-003 rejection",
+      "result": "passed",
+      "observed": "The high-risk payment incident entered ESCALATED (ROLLED BACK) after rejection and recorded human L3 escalation."
+    },
+    {
+      "name": "RB-004 canary rollback",
+      "result": "passed",
+      "observed": "After approval, failed canary verification escalated the incident and set canaryWeight to 0 and checkoutV2Enabled to false."
+    },
+    {
+      "name": "Unknown module owner routing",
+      "result": "passed",
+      "observed": "Product routed to Hem, Sales to Mukesh, Purchase to Kavi, Infrastructure to On-Call SRE, and CATS to Stalin."
+    },
+    {
+      "name": "Resolve and learn",
+      "result": "passed",
+      "observed": "An unknown Purchase incident was resolved by Kavi and created low-risk runbook RB-005."
+    },
+    {
+      "name": "Learned runbook reuse and false-positive regression",
+      "result": "fixed and passed",
+      "observed": "RB-005 first matched an unrelated Sales incident on a generic shared word. Matching was tightened to require an exact error-code match or multiple specific symptom terms. Regression checks then confirmed unrelated Sales incidents route to Mukesh while an exact repeat matches RB-005 and auto-resolves."
+    },
+    {
+      "name": "RB-002 symptom matching",
+      "result": "passed",
+      "observed": "A stale Redis cache incident with a different error code matched RB-002 and reached RESOLVED at LOW risk."
+    },
+    {
+      "name": "Alert storm deduplication",
+      "result": "passed",
+      "observed": "Two storm submissions returned the same incident ID, dedupedCount was 5, and the audit log recorded suppression of four duplicate alerts."
+    },
+    {
+      "name": "RCA endpoint",
+      "result": "passed",
+      "observed": "The RCA response included a root cause and a five-entry timeline for the storm incident."
+    },
+    {
+      "name": "Empty incident validation",
+      "result": "passed",
+      "observed": "An empty incident body returned 400 BadRequest and did not increase the ticket count."
+    },
+    {
+      "name": "Approval state guard",
+      "result": "passed",
+      "observed": "Approving a ticket that was not awaiting approval returned 409 Conflict."
+    },
+    {
+      "name": "Runbook list and custom creation",
+      "result": "passed",
+      "observed": "GET /api/runbooks returned runbooks and POST /api/runbooks created a custom low-risk runbook."
+    },
+    {
+      "name": "Mock microservice crash and recovery",
+      "result": "passed",
+      "observed": "The mock service health endpoint returned healthy, crash mode returned 503, and recovery restored healthy status."
+    },
+    {
+      "name": "Socket.IO event contract",
+      "result": "passed",
+      "observed": "A live Socket.IO client received tickets:update, runbooks:update, telemetry:update, and agent:step with the expected payload shapes."
+    },
+    {
+      "name": "Durable state load",
+      "result": "passed",
+      "observed": "A fresh Node process loaded a persisted ticket and custom runbook from data/state.json."
+    },
+    {
+      "name": "Concurrent persistence writes and interrupted ingestion recovery",
+      "result": "fixed and passed",
+      "observed": "Concurrent verification processes collided on a shared temporary filename. Persistence now uses unique temporary files, and startup resumes tickets left in INGESTED. The recovered default-module incident routed to On-Call SRE."
+    },
+    {
+      "name": "Default fields and durable resolve-and-learn",
+      "result": "passed",
+      "observed": "An incident omitting relatedModule and errorCode defaulted to Infrastructure and ERR-UNKNOWN, routed to On-Call SRE, resolved, and persisted together with learned runbook RB-007."
+    },
+    {
+      "name": "Persistence error during storm ingestion",
+      "result": "fixed and passed",
+      "observed": "The storm route performed redundant synchronous state writes after each audit step. Redundant writes were removed, temporary filenames are unique, and the previously interrupted incident resumed on startup."
+    },
+    {
+      "name": "Payment storm deduplication plus high-risk approval",
+      "result": "passed",
+      "observed": "Two PagerDuty storm submissions produced one incident with dedupedCount 5; whole-word symptom matching selected RB-003 at HIGH risk; approval resolved the ticket."
+    },
+    {
+      "name": "Whole-word runbook matching",
+      "result": "fixed and passed",
+      "observed": "Substring matches such as data inside database and cause inside because could select RB-002 incorrectly. Matching now compares whole tokens and phrases; the payment database storm matched RB-003."
+    },
+    {
+      "name": "Missing error-code fallback specificity",
+      "result": "fixed and passed",
+      "observed": "A generic ERR-UNKNOWN default initially matched a learned runbook by code alone. ERR-UNKNOWN is now treated as non-specific: an unrelated Email incident routed to Mukesh, while the archive symptoms still matched RB-007."
+    },
+    {
+      "name": "ServiceNow exact-code and default-module route",
+      "result": "passed",
+      "observed": "With relatedModule omitted, the ServiceNow incident defaulted to Infrastructure, matched exact error ERR-PAY-POOL to RB-003, and entered AWAITING_APPROVAL at HIGH risk. The ticket survived an API restart and was recovered from data/state.json."
+    },
+    {
+      "name": "Windows state replacement during approval",
+      "result": "fixed and passed",
+      "observed": "Windows EPERM on rename could return HTTP 500 after a high-risk action completed. Persistence now falls back to copying the unique temporary snapshot on Windows. A new RB-003 approval returned RESOLVED successfully and the same status was verified in data/state.json."
+    },
+    {
+      "name": "Five concurrent webhook storm submissions",
+      "result": "passed",
+      "observed": "Five simultaneous Webhook submissions all returned 201 with the same incident ID. One ticket was saved with dedupedCount 5 and assigned to the Sales owner."
+    }
+  ]
+}

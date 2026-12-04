@@ -398,6 +398,55 @@ const INITIAL_NOTIFICATIONS = [
 
 const AppContext = createContext(null);
 
+const apiRequest = async (path, options = {}) => {
+  const response = await fetch(path, {
+    ...options,
+    headers: { 'Content-Type': 'application/json', ...options.headers },
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error || `API request failed (${response.status})`);
+  return payload;
+};
+
+const fromApiRunbook = (book) => ({
+  ...book,
+  module: book.relatedModule || book.module || 'Infrastructure',
+  title: book.title || book.error,
+  executionCommand: book.previewCommand || book.executionCommand || '',
+  riskLevel: String(book.riskLevel || 'LOW').toLowerCase() === 'high' ? 'High' : 'Low',
+});
+
+const fromApiTicket = (ticket) => {
+  const statusMap = {
+    INGESTED: 'Investigating', EXECUTING: 'Investigating', AWAITING_APPROVAL: 'Awaiting Approval',
+    ASSIGNED_TO_OWNER: 'Assigned', OPEN: 'Assigned', RESOLVED: 'Resolved',
+    'ESCALATED (ROLLED BACK)': 'Escalated',
+  };
+  const audit = ticket.auditLog || [];
+  const runbook = ticket.runbook;
+  const analysis = ticket.analysis || {};
+  const description = [ticket.description, ticket.additionalDetails && `Additional details: ${ticket.additionalDetails}`]
+    .filter(Boolean).join('\n\n') || ticket.message || '';
+  const status = statusMap[ticket.status] || ticket.status || 'Investigating';
+  const timeline = audit.map((entry) => ({
+    stage: entry.step.includes('Runbook') ? 'Runbook Matching' : entry.step.includes('execution') ? 'Resolution' : 'AI Investigation',
+    time: entry.time, status: entry.status === 'success' ? 'completed' : entry.status === 'warning' ? 'warning' : 'completed',
+    message: entry.step, techLog: `[${entry.status?.toUpperCase() || 'INFO'}] ${entry.step}`,
+  }));
+  return {
+    ...ticket, title: ticket.message || ticket.errorCode || ticket.id, employeeTitle: ticket.message || ticket.errorCode,
+    module: ticket.relatedModule || 'Infrastructure', errorCode: ticket.errorCode || 'ERR-UNKNOWN',
+    severity: (analysis.severity || 'P3 - Moderate').includes('High') ? 'High' : 'Medium', status,
+    assignedOwner: ticket.assignedOwner || analysis.assignedOwner || 'On-Call SRE', reporter: ticket.source || 'Internal Portal',
+    createdAt: ticket.createdAt, updatedAt: ticket.resolvedAt || ticket.createdAt, description,
+    employeeSummary: ticket.ticketReply || description, confidence: Math.round((analysis.confidenceScore || 0.58) * 100),
+    hypothesis: analysis.rootCauseSummary || '', isKnownError: Boolean(runbook), matchedRunbookId: runbook?.id || analysis.matchedRunbookId,
+    riskLevel: runbook?.riskLevel === 'HIGH' ? 'High' : 'Low', deduplicatedCount: ticket.dedupedCount || 1,
+    currentStageIndex: status === 'Resolved' ? 6 : status === 'Awaiting Approval' ? 3 : 2, timeline,
+    finalResolution: ticket.resolution?.solution || ticket.ticketReply,
+  };
+};
+
 function AppProvider({ children }) {
   // Role: 'select' | 'employee' | 'engineer'
   const [role, setRole] = useState(() => localStorage.getItem(STORAGE_KEYS.ROLE) || 'select');
@@ -465,6 +514,30 @@ function AppProvider({ children }) {
       };
     }
   });
+
+  // The API is the shared source of truth; polling also recovers updates if the UI reconnects.
+  useEffect(() => {
+    let active = true;
+    let loading = false;
+    const refresh = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const [tickets, books] = await Promise.all([apiRequest('/api/tickets'), apiRequest('/api/runbooks')]);
+        if (!active) return;
+        setIncidents(tickets.map(fromApiTicket).reverse());
+        setRunbooks(books.map(fromApiRunbook));
+      } catch (error) {
+        if (active && !window.__autoResolveApiNotice) {
+          window.__autoResolveApiNotice = true;
+          console.warn(`AutoResolve API is unavailable: ${error.message}`);
+        }
+      } finally { loading = false; }
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
 
   // Modals & Toasts
   const [toasts, setToasts] = useState([]);
@@ -582,491 +655,58 @@ function AppProvider({ children }) {
     []
   );
 
-  /**
-   * Action: Approve & Execute High-Risk Runbook (Stage 4 -> 5 -> 6 -> 7)
-   */
-  const approveAndExecuteIncident = useCallback(
-    (incidentId) => {
-      const target = incidents.find((i) => i.id === incidentId);
-      if (!target) return;
+  const approveAndExecuteIncident = useCallback(async (incidentId) => {
+    try {
+      await apiRequest(`/api/tickets/${incidentId}/approve`, { method: 'POST', body: JSON.stringify({ approvedBy: 'Alex Rivera' }) });
+      addToast(`${incidentId} approved and executed.`, 'success');
+    } catch (error) { addToast(error.message, 'error'); }
+  }, [addToast]);
 
-      const rb = runbooks.find((r) => r.id === target.matchedRunbookId);
-      const t1 = nowTime();
-
-      setIncidents((prev) =>
-        prev.map((inc) => {
-          if (inc.id !== incidentId) return inc;
-          const updatedTimeline = [
-            ...inc.timeline.map((step) =>
-              step.status === 'pending_approval'
-                ? {
-                    ...step,
-                    time: t1,
-                    status: 'completed',
-                    message: `Human approval granted by Alex Rivera. Executed ${rb ? rb.id : 'Runbook'} safely.`,
-                    techLog: `[EXECUTOR] signoff=APPROVED cmd="${rb ? rb.executionCommand : 'runbook_exec'}" exit_code=0`,
-                  }
-                : step
-            ),
-            {
-              stage: 'Verification',
-              time: t1,
-              status: 'completed',
-              message: 'Post-execution telemetry verified: latency normalized and connection pool at 24% utilization.',
-              techLog: '[VERIFY] active_conns=48/200 p99_latency=118ms check=PASS',
-            },
-            {
-              stage: 'Learning',
-              time: t1,
-              status: 'completed',
-              message: `Recorded successful high-risk execution metrics for ${rb ? rb.id : 'Runbook'}.`,
-              techLog: `[LEARN] updated confidence weight for ${inc.errorCode}`,
-            },
-            {
-              stage: 'RCA Generation',
-              time: t1,
-              status: 'completed',
-              message: `Generated Root Cause Analysis report RCA-${inc.id.replace('INC-', '')}.`,
-              techLog: `[RCA] created RCA-${inc.id.replace('INC-', '')}`,
-            },
-          ];
-
-          const resolvedInc = {
-            ...inc,
-            status: 'Resolved',
-            updatedAt: nowDateTime(),
-            currentStageIndex: 6,
-            employeeSummary: 'Your issue has been resolved. Our engineering team approved and completed the fix, and all services are operating normally.',
-            finalResolution: rb
-              ? `Approved & executed ${rb.id} (${rb.title}): ${rb.solution}`
-              : 'Approved & executed mitigation workflow.',
-            timeline: updatedTimeline,
-          };
-
-          createRcaForIncident(
-            resolvedInc,
-            resolvedInc.finalResolution,
-            'PASSED — Connection pool utilization dropped from 100% to 24%; checkout p99 latency restored to 118ms.',
-            [
-              'Configure hard idle_in_transaction_session_timeout = 30000ms on PostgreSQL.',
-              'Add circuit breaker on checkout webhook retry workers.',
-              'Keep human approval gate active for production database pool drains.',
-            ]
-          );
-
-          return resolvedInc;
-        })
-      );
-
-      pushNotification({
-        title: `Resolved: ${target.title}`,
-        employeeMessage: 'Your issue has been resolved. Everything is back to normal.',
-        engineerMessage: `${target.id} approved, verified, and resolved. RCA report ready.`,
-        incidentId: target.id,
-        type: 'success',
-      });
-      addToast(`${target.id} approved, executed, and resolved!`, 'success');
-    },
-    [incidents, runbooks, createRcaForIncident, pushNotification, addToast]
-  );
-
-  /**
-   * Action: Reject & Escalate High-Risk Incident
-   */
-  const rejectAndEscalateIncident = useCallback(
-    (incidentId) => {
-      const target = incidents.find((i) => i.id === incidentId);
-      if (!target) return;
-      const t1 = nowTime();
-
-      setIncidents((prev) =>
-        prev.map((inc) => {
-          if (inc.id !== incidentId) return inc;
-          return {
-            ...inc,
-            status: 'Escalated',
-            updatedAt: nowDateTime(),
-            employeeSummary: `This issue has been assigned to your IT team (${inc.assignedOwner}) for specialized manual review.`,
-            escalationReason: `Automated runbook execution rejected at High-Risk safety gate. Escalated directly to ${inc.assignedOwner} (${inc.module} Owner).`,
-            timeline: [
-              ...inc.timeline.map((step) =>
-                step.status === 'pending_approval'
-                  ? {
-                      ...step,
-                      time: t1,
-                      status: 'failed',
-                      message: `Runbook execution rejected by engineer. Escalated to module owner ${inc.assignedOwner}.`,
-                      techLog: `[ESCALATE] gate=REJECTED routed_to=${inc.assignedOwner} priority=P1`,
-                    }
-                  : step
-              ),
-            ],
-          };
-        })
-      );
-
-      pushNotification({
-        title: `Escalated: ${target.title}`,
-        employeeMessage: `This issue has been assigned to your IT team (${target.assignedOwner}) for priority handling.`,
-        engineerMessage: `${target.id} rejected at approval gate and escalated to ${target.assignedOwner}.`,
-        incidentId: target.id,
-        type: 'error',
-      });
-      addToast(`${target.id} escalated to ${target.assignedOwner}.`, 'warning');
-    },
-    [incidents, pushNotification, addToast]
-  );
-
-  /**
-   * Action: Manual Execute Approved Low-Risk Runbook
-   */
-  const executeLowRiskRunbook = useCallback(
-    (incidentId) => {
-      const target = incidents.find((i) => i.id === incidentId);
-      if (!target) return;
-      const rb = runbooks.find((r) => r.id === target.matchedRunbookId);
-      const t1 = nowTime();
-
-      setIncidents((prev) =>
-        prev.map((inc) => {
-          if (inc.id !== incidentId) return inc;
-          const updatedTimeline = [
-            ...inc.timeline,
-            {
-              stage: 'Resolution',
-              time: t1,
-              status: 'completed',
-              message: `Executed approved Runbook ${rb ? rb.id : ''} (${rb ? rb.title : 'Standard Fix'}).`,
-              techLog: `[EXECUTOR] cmd="${rb ? rb.executionCommand : 'auto_fix'}" status=OK`,
-            },
-            {
-              stage: 'Verification',
-              time: t1,
-              status: 'completed',
-              message: 'Health metrics verified within normal operating thresholds.',
-              techLog: '[VERIFY] probe=healthy latency=28ms status=PASS',
-            },
-            {
-              stage: 'Learning',
-              time: t1,
-              status: 'completed',
-              message: 'Updated Runbook execution telemetry.',
-              techLog: '[LEARN] knowledge_base_updated=true',
-            },
-            {
-              stage: 'RCA Generation',
-              time: t1,
-              status: 'completed',
-              message: `Generated RCA-${inc.id.replace('INC-', '')}.`,
-              techLog: `[RCA] created RCA-${inc.id.replace('INC-', '')}`,
-            },
-          ];
-
-          const resolvedInc = {
-            ...inc,
-            status: 'Resolved',
-            updatedAt: nowDateTime(),
-            currentStageIndex: 6,
-            employeeSummary: 'Your issue has been resolved. AutoResolve AI applied a verified fix and confirmed everything is healthy.',
-            finalResolution: rb
-              ? `Executed ${rb.id}: ${rb.solution}`
-              : 'Executed automated remediation workflow.',
-            timeline: updatedTimeline,
-          };
-
-          createRcaForIncident(
-            resolvedInc,
-            resolvedInc.finalResolution,
-            'PASSED — All post-remediation service probes returned HTTP 200 OK.'
-          );
-          return resolvedInc;
-        })
-      );
-
-      addToast(`${target.id} resolved via Runbook execution!`, 'success');
-    },
-    [incidents, runbooks, createRcaForIncident, addToast]
-  );
+  const rejectAndEscalateIncident = useCallback(async (incidentId) => {
+    try {
+      await apiRequest(`/api/tickets/${incidentId}/reject`, { method: 'POST', body: JSON.stringify({ rejectedBy: 'Alex Rivera' }) });
+      addToast(`${incidentId} rejected and escalated.`, 'warning');
+    } catch (error) { addToast(error.message, 'error'); }
+  }, [addToast]);
+  const executeLowRiskRunbook = useCallback(async (incidentId) => {
+    try {
+      await apiRequest(`/api/tickets/${incidentId}/execute`, { method: 'POST' });
+      addToast(`${incidentId} resolved through its runbook.`, 'success');
+    } catch (error) { addToast(error.message, 'error'); }
+  }, [addToast]);
 
   /**
    * Action: Resolve & Learn (Stage 4 -> 5 -> 6 -> 7 for Unknown Errors)
    */
-  const completeResolveAndLearn = useCallback(
-    (incidentId, { solutionTitle, solutionSteps, riskLevel, ticketReply }) => {
-      const target = incidents.find((i) => i.id === incidentId);
-      if (!target) return;
-
-      const newRbId = `RB-${100 + runbooks.length + 1}`;
-      const newRunbook = {
-        id: newRbId,
-        module: target.module,
-        error: target.errorCode || 'ERR-CUSTOM-01',
-        title: solutionTitle,
-        description: target.description,
-        process: target.process,
-        solution: solutionSteps,
-        executionCommand: `# Learned workflow for ${target.process}\n${solutionSteps}`,
-        riskLevel: riskLevel || 'Low',
-        successRate: '100%',
-        lastUpdated: new Date().toISOString().split('T')[0],
-        newlyLearned: true,
-      };
-
-      setRunbooks((prev) => [newRunbook, ...prev]);
-
-      const t1 = nowTime();
-      setIncidents((prev) =>
-        prev.map((inc) => {
-          if (inc.id !== incidentId) return inc;
-          const updatedTimeline = [
-            ...inc.timeline,
-            {
-              stage: 'Resolution',
-              time: t1,
-              status: 'completed',
-              message: `Owner ${inc.assignedOwner} applied custom fix: "${solutionTitle}". Reply sent to user.`,
-              techLog: `[OWNER-FIX] owner=${inc.assignedOwner} reply="${ticketReply}"`,
-            },
-            {
-              stage: 'Verification',
-              time: t1,
-              status: 'completed',
-              message: 'Post-fix verification passed across affected endpoints.',
-              techLog: '[VERIFY] synthetic_check=PASS error_count=0',
-            },
-            {
-              stage: 'Learning',
-              time: t1,
-              status: 'completed',
-              message: `New Runbook ${newRbId} ("${solutionTitle}") saved to Runbook Library for future autonomous resolution.`,
-              techLog: `[LEARN] indexed_runbook=${newRbId} module=${inc.module} error=${inc.errorCode}`,
-            },
-            {
-              stage: 'RCA Generation',
-              time: t1,
-              status: 'completed',
-              message: `Generated RCA-${inc.id.replace('INC-', '')}.`,
-              techLog: `[RCA] created RCA-${inc.id.replace('INC-', '')}`,
-            },
-          ];
-
-          const resolvedInc = {
-            ...inc,
-            status: 'Resolved',
-            isKnownError: true,
-            matchedRunbookId: newRbId,
-            updatedAt: nowDateTime(),
-            currentStageIndex: 6,
-            ownerReply: ticketReply,
-            employeeSummary: `Your issue has been resolved by ${inc.assignedOwner}: "${ticketReply}"`,
-            finalResolution: `${solutionSteps} (Saved to Runbook Library as ${newRbId})`,
-            timeline: updatedTimeline,
-          };
-
-          createRcaForIncident(
-            resolvedInc,
-            resolvedInc.finalResolution,
-            'PASSED — Verified service stability after owner remediation; new Runbook indexed.',
-            [
-              `Monitor ${inc.process} using newly learned Runbook ${newRbId}.`,
-              `Add timeout and retry telemetry alerts for ${inc.errorCode}.`,
-              'Schedule peer review of learned runbook automation script.',
-            ]
-          );
-
-          return resolvedInc;
-        })
-      );
-
-      pushNotification({
-        title: `Resolved & Learned: ${target.title}`,
-        employeeMessage: `Your issue has been resolved. ${ticketReply}`,
-        engineerMessage: `${target.id} resolved by ${target.assignedOwner}. New Runbook ${newRbId} added to library.`,
-        incidentId: target.id,
-        type: 'success',
+  const completeResolveAndLearn = useCallback(async (incidentId, { solutionTitle, solutionSteps, ticketReply }) => {
+    try {
+      await apiRequest(`/api/tickets/${incidentId}/resolve-learn`, {
+        method: 'POST',
+        body: JSON.stringify({ solution: `${solutionTitle}: ${solutionSteps}`, resolvedBy: 'Assigned owner', notes: ticketReply }),
       });
       setResolveModalIncident(null);
-      addToast(`Resolved & saved new Runbook ${newRbId}!`, 'success');
-    },
-    [incidents, runbooks, createRcaForIncident, pushNotification, addToast]
-  );
-
-  /**
-   * Action: Employee Raises an Issue (Stage 1 -> Stage 2 -> Stage 3)
-   */
+      addToast(`${incidentId} resolved and a runbook was learned.`, 'success');
+    } catch (error) { addToast(error.message, 'error'); }
+  }, [addToast]);
   const createEmployeeIssue = useCallback(
-    ({ title, module, errorCode, description, process, details }) => {
-      const idNum = 2042 + incidents.length;
-      const newId = `INC-${idNum}`;
-      const owner = MODULE_OWNER_MAP[module] || 'Hem';
-      const normalizedCode = (errorCode || '').trim().toUpperCase();
-
-      // Check if error code matches an existing runbook
-      const matchedRb = normalizedCode
-        ? runbooks.find((r) => r.error.toUpperCase() === normalizedCode)
-        : runbooks.find((r) => r.module === module && title.toLowerCase().includes(r.module.toLowerCase()) && false);
-
-      const t1 = nowTime();
-      const isKnown = Boolean(matchedRb);
-      const isHighRisk = matchedRb?.riskLevel === 'High';
-
-      let status = 'Assigned';
-      let employeeSummary = `This issue has been assigned to your IT team (${owner}) for investigation.`;
-      let currentStageIndex = 3;
-
-      const timeline = [
-        {
-          stage: 'Incident Received',
-          time: t1,
-          status: 'completed',
-          message: `Ticket submitted via Employee Portal by Priya Nair (Module: ${module}).`,
-          techLog: `[INGEST] ticket=${newId} module=${module} process="${process}" details="${details || 'none'}"`,
-        },
-        {
-          stage: 'AI Investigation',
-          time: t1,
-          status: 'completed',
-          message: `AutoResolve AI analyzed symptoms in ${process || module} and scanned Runbook Library.`,
-          techLog: `[AI-AGENT] scanning logs for module=${module} code=${normalizedCode || 'UNSPECIFIED'}`,
-        },
-      ];
-
-      if (isKnown && !isHighRisk) {
-        status = 'Resolved';
-        currentStageIndex = 6;
-        employeeSummary = `Your issue has been resolved. We found an existing solution (${matchedRb.id}) and applied it automatically.`;
-        timeline.push(
-          {
-            stage: 'Runbook Matching',
-            time: t1,
-            status: 'completed',
-            message: `Matched Low-Risk Runbook ${matchedRb.id} (${matchedRb.title}).`,
-            techLog: `[MATCHER] runbook=${matchedRb.id} risk=Low`,
-          },
-          {
-            stage: 'Resolution',
-            time: t1,
-            status: 'completed',
-            message: `Auto-executed ${matchedRb.id}: ${matchedRb.solution}`,
-            techLog: `[EXECUTOR] cmd="${matchedRb.executionCommand}" status=OK`,
-          },
-          {
-            stage: 'Verification',
-            time: t1,
-            status: 'completed',
-            message: 'Post-fix verification passed.',
-            techLog: '[VERIFY] check=PASS',
-          },
-          {
-            stage: 'Learning',
-            time: t1,
-            status: 'completed',
-            message: 'Updated Runbook success metrics.',
-            techLog: `[LEARN] rb=${matchedRb.id}`,
-          },
-          {
-            stage: 'RCA Generation',
-            time: t1,
-            status: 'completed',
-            message: `Generated RCA-${idNum}.`,
-            techLog: `[RCA] id=RCA-${idNum}`,
-          }
-        );
-      } else if (isKnown && isHighRisk) {
-        status = 'Awaiting Approval';
-        currentStageIndex = 3;
-        employeeSummary = 'We found an existing solution. This fix needs your approval from an IT engineer before execution.';
-        timeline.push(
-          {
-            stage: 'Runbook Matching',
-            time: t1,
-            status: 'completed',
-            message: `Matched High-Risk Runbook ${matchedRb.id} (${matchedRb.title}).`,
-            techLog: `[MATCHER] runbook=${matchedRb.id} risk=High`,
-          },
-          {
-            stage: 'Resolution',
-            time: t1,
-            status: 'pending_approval',
-            message: `Awaiting engineering approval before executing ${matchedRb.id}.`,
-            techLog: `[GATEKEEPER] owner=${owner} awaiting_approval=true`,
-          }
-        );
-      } else {
-        status = 'Assigned';
-        currentStageIndex = 3;
-        employeeSummary = `This issue has been assigned to your IT team (${owner}). No prior automated runbook matched this pattern.`;
-        timeline.push(
-          {
-            stage: 'Runbook Matching',
-            time: t1,
-            status: 'warning',
-            message: `No matching Runbook found (Unknown Error). Routed to ${module} owner: ${owner}.`,
-            techLog: `[ROUTER] match=NONE module=${module} assigned_owner=${owner}`,
-          },
-          {
-            stage: 'Resolution',
-            time: t1,
-            status: 'in_progress',
-            message: `Awaiting diagnosis and resolution from ${owner}.`,
-            techLog: `[OWNER-QUEUE] assigned=${owner} status=OPEN`,
-          }
-        );
-      }
-
-      const newIncident = {
-        id: newId,
-        title,
-        employeeTitle: title,
-        source: 'Internal Portal',
-        module,
-        errorCode: normalizedCode || 'ERR-EMP-REPORT',
-        severity: isHighRisk ? 'High' : 'Medium',
-        status,
-        assignedOwner: owner,
-        reporter: 'Priya Nair',
-        createdAt: nowDateTime(),
-        updatedAt: nowDateTime(),
-        process: process || `${module.toLowerCase()}-core-service`,
-        description: description + (details ? `\nAdditional context: ${details}` : ''),
-        employeeSummary,
-        confidence: isKnown ? 95 : 74,
-        hypothesis: isKnown
-          ? `Known error signature matching ${matchedRb.id}.`
-          : `Novel runtime behavior reported in ${process || module}; requires owner triage by ${owner}.`,
-        isKnownError: isKnown,
-        matchedRunbookId: matchedRb ? matchedRb.id : null,
-        riskLevel: matchedRb ? matchedRb.riskLevel : 'Medium',
-        correlatedDeployment: 'None detected',
-        deduplicatedCount: 1,
-        currentStageIndex,
-        finalResolution:
-          status === 'Resolved' && matchedRb ? `Auto-executed ${matchedRb.id}: ${matchedRb.solution}` : undefined,
-        timeline,
-      };
-
-      setIncidents((prev) => [newIncident, ...prev]);
-
-      if (status === 'Resolved') {
-        createRcaForIncident(
-          newIncident,
-          newIncident.finalResolution,
-          'PASSED — Automated verification confirmed healthy service state.'
-        );
-      }
-
-      pushNotification({
-        title: `Ticket Created: ${newId}`,
-        employeeMessage: employeeSummary,
-        engineerMessage: `New Employee Portal ticket ${newId} (${module}) → Status: ${status}.`,
-        incidentId: newId,
-        type: status === 'Resolved' ? 'success' : 'info',
+    async ({ title, module, errorCode, description, process, details }) => {
+      const ticket = await apiRequest('/api/incidents', {
+        method: 'POST',
+        body: JSON.stringify({ title, relatedModule: module, errorCode: (errorCode || '').trim().toUpperCase(), description, additionalDetails: details, process, source: 'Internal Portal' }),
       });
-
-      addToast(`Ticket ${newId} created!`, 'success');
+      const newIncident = fromApiTicket(ticket);
+      setIncidents((prev) => [newIncident, ...prev.filter((item) => item.id !== ticket.id)]);
+      pushNotification({
+        title: `Ticket Created: ${ticket.id}`,
+        employeeMessage: 'Your issue was submitted and is being analyzed.',
+        engineerMessage: `New Employee Portal ticket ${ticket.id} (${module}).`,
+        incidentId: ticket.id,
+        type: 'info',
+      });
+      addToast(`Ticket ${ticket.id} created!`, 'success');
       return newIncident;
     },
-    [incidents.length, runbooks, createRcaForIncident, pushNotification, addToast]
+    [pushNotification, addToast]
   );
 
   /**
@@ -1397,29 +1037,21 @@ function AppProvider({ children }) {
    * Runbook CRUD
    */
   const saveRunbook = useCallback(
-    (rbData) => {
-      if (rbData.id) {
-        setRunbooks((prev) =>
-          prev.map((r) =>
-            r.id === rbData.id
-              ? { ...r, ...rbData, lastUpdated: new Date().toISOString().split('T')[0] }
-              : r
-          )
-        );
-        addToast(`Runbook ${rbData.id} updated.`, 'success');
-      } else {
-        const newRb = {
-          ...rbData,
-          id: `RB-${100 + runbooks.length + 1}`,
-          successRate: '100%',
-          lastUpdated: new Date().toISOString().split('T')[0],
-        };
-        setRunbooks((prev) => [newRb, ...prev]);
-        addToast(`Runbook ${newRb.id} added to library.`, 'success');
-      }
-      setRunbookModalState({ open: false, runbook: null });
+    async (rbData) => {
+      try {
+        const isUpdate = Boolean(rbData.id);
+        const path = isUpdate ? `/api/runbooks/${rbData.id}` : '/api/runbooks';
+        const saved = await apiRequest(path, {
+          method: isUpdate ? 'PUT' : 'POST',
+          body: JSON.stringify({ ...rbData, relatedModule: rbData.module, riskLevel: String(rbData.riskLevel || 'Low').toUpperCase(), error: rbData.error || rbData.errorCode }),
+        });
+        const normalized = fromApiRunbook(saved);
+        setRunbooks((previous) => isUpdate ? previous.map((book) => book.id === normalized.id ? normalized : book) : [normalized, ...previous]);
+        addToast(`Runbook ${normalized.id} ${isUpdate ? 'updated' : 'added to library'}.`, 'success');
+        setRunbookModalState({ open: false, runbook: null });
+      } catch (error) { addToast(error.message, 'error'); }
     },
-    [runbooks.length, addToast]
+    [addToast]
   );
 
   /**
@@ -2755,7 +2387,7 @@ function EmployeeDashboard() {
 
 // PAGE 2: Raise an Issue
 function EmployeeRaiseIssue() {
-  const { createEmployeeIssue, navigate } = useApp();
+  const { createEmployeeIssue, navigate, addToast } = useApp();
   const [title, setTitle] = useState('');
   const [module, setModule] = useState('Product');
   const [errorCode, setErrorCode] = useState('');
@@ -2764,18 +2396,13 @@ function EmployeeRaiseIssue() {
   const [details, setDetails] = useState('');
   const [submittedTicket, setSubmittedTicket] = useState(null);
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     if (!title.trim() || !description.trim()) return;
-    const created = createEmployeeIssue({
-      title,
-      module,
-      errorCode,
-      description,
-      process,
-      details,
-    });
-    setSubmittedTicket(created);
+    try {
+      const created = await createEmployeeIssue({ title, module, errorCode, description, process, details });
+      setSubmittedTicket(created);
+    } catch (error) { addToast(error.message, 'error'); }
   };
 
   if (submittedTicket) {
